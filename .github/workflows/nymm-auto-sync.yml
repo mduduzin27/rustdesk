@@ -1,0 +1,71 @@
+name: NYMM Auto-Sync Upstream RustDesk
+
+on:
+  schedule:
+    # Every Monday at 01:00 UTC (03:00 SAST)
+    - cron: "0 1 * * 1"
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Force rebuild even if v<latest>-nymm release already exists"
+        type: boolean
+        required: false
+        default: false
+      target_tag:
+        description: "Optional upstream rustdesk/rustdesk tag (blank = latest release)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  check-upstream:
+    name: Check for new upstream RustDesk release
+    runs-on: ubuntu-22.04
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_tag: ${{ steps.check.outputs.upstream_tag }}
+      release_tag: ${{ steps.check.outputs.release_tag }}
+    steps:
+      - name: Compare upstream latest release against NYMM releases
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TARGET_TAG" ]; then
+            UPSTREAM_TAG="$TARGET_TAG"
+          else
+            UPSTREAM_TAG="$(curl -fsSL https://api.github.com/repos/rustdesk/rustdesk/releases/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+          fi
+          RELEASE_TAG="v${UPSTREAM_TAG#v}-nymm"
+          echo "Upstream tag: ${UPSTREAM_TAG} -> NYMM release tag: ${RELEASE_TAG}"
+
+          EXISTS="false"
+          if gh release view "$RELEASE_TAG" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            EXISTS="true"
+          fi
+
+          if [ "$EXISTS" = "true" ] && [ "$FORCE_REBUILD" != "true" ]; then
+            echo "Release ${RELEASE_TAG} already exists; nothing to build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building NYMM release ${RELEASE_TAG} from upstream ${UPSTREAM_TAG}."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "upstream_tag=${UPSTREAM_TAG}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+  build-and-release:
+    name: Build and publish ${{ needs.check-upstream.outputs.release_tag }}
+    needs: [check-upstream]
+    if: needs.check-upstream.outputs.should_build == 'true'
+    uses: ./.github/workflows/nymm-release.yml
+    with:
+      upstream_ref: ${{ needs.check-upstream.outputs.upstream_tag }}
+      release_tag: ${{ needs.check-upstream.outputs.release_tag }}
